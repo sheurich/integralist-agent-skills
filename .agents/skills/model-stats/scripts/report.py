@@ -47,12 +47,18 @@ PLACEHOLDER = "/*__REPORT__*/null"
 COLUMNS = (
     "hour",
     "harness",
-    "provider",
+    "modelVendor",
     "model",
     "effort",
     "project",
     "session",
     "basis",
+    "accessProvider",
+    "backendRoute",
+    "backendBasis",
+    "rawModel",
+    "responseModel",
+    "api",
     "requests",
     "input",
     "output",
@@ -80,6 +86,10 @@ class Usage:
     cache_write: int
     cache_write_1h: int = 0
     cost: float | None = None
+    raw_model: str = ""
+    access_provider: str = UNKNOWN
+    api: str = UNKNOWN
+    response_model: str = ""
 
     @property
     def tokens(self) -> int:
@@ -164,7 +174,7 @@ def normalize_model(raw: str) -> str:
     return name or UNKNOWN
 
 
-def provider_of(model: str) -> str:
+def model_vendor_of(model: str) -> str:
     if model.startswith("claude"):
         return "Anthropic"
     if re.match(r"(gpt|o\d|codex|chatgpt)", model):
@@ -179,6 +189,24 @@ def provider_of(model: str) -> str:
 
 
 # --- loaders ------------------------------------------------------------------
+
+
+def _source_label(value: object) -> str:
+    """Keep recorded identifiers verbatim; missing/invalid metadata stays unknown."""
+    return value if isinstance(value, str) and value.strip() else UNKNOWN
+
+
+def backend_route(usage: Usage) -> tuple[str, str]:
+    """Report adapter-name or selector hints, never an attested serving host."""
+    if usage.harness == "pi":
+        adapters = {"amazon-bedrock": "Bedrock", "google-vertex": "Vertex AI"}
+        if usage.access_provider in adapters:
+            return adapters[usage.access_provider], "adapter"
+    prefix, separator, remainder = usage.raw_model.strip().lower().partition("/")
+    selectors = {"bedrock": "Bedrock", "amazon-bedrock": "Bedrock", "gemini": "Gemini"}
+    if separator and remainder and prefix in selectors:
+        return selectors[prefix], "selector-heuristic"
+    return UNKNOWN, "unknown"
 
 
 def load_claude(home: Path) -> list[Usage]:
@@ -205,6 +233,7 @@ def load_claude(home: Path) -> list[Usage]:
                     session=str(rec.get("sessionId") or path.stem),
                     project=_project(rec.get("cwd")),
                     model=normalize_model(model),
+                    raw_model=model,
                     effort=_effort(rec.get("effort")),
                     at=at,
                     input=_int(usage.get("input_tokens")),
@@ -221,7 +250,7 @@ def load_codex(home: Path) -> list[Usage]:
     """Codex logs per-turn deltas in `last_token_usage`; input includes cache."""
     usages: list[Usage] = []
     for path in sorted((home / ".codex" / "sessions").rglob("*.jsonl")):
-        session, project, model, effort = path.stem, UNKNOWN, UNKNOWN, UNKNOWN
+        session, project, model, raw_model, effort = path.stem, UNKNOWN, UNKNOWN, "", UNKNOWN
         last_total: object = None
         for rec in _jsonl(path):
             payload = _dict(rec.get("payload"))
@@ -231,7 +260,8 @@ def load_codex(home: Path) -> list[Usage]:
                 project = _project(payload.get("cwd"))
             elif kind == "turn_context":
                 if isinstance(payload.get("model"), str):
-                    model = normalize_model(payload["model"])
+                    raw_model = payload["model"]
+                    model = normalize_model(raw_model)
                 effort = _effort(payload.get("effort"))
             elif kind == "event_msg" and payload.get("type") == "token_count":
                 info = _dict(payload.get("info"))
@@ -249,6 +279,7 @@ def load_codex(home: Path) -> list[Usage]:
                         session=session,
                         project=project,
                         model=model,
+                        raw_model=raw_model,
                         effort=effort,
                         at=at,
                         input=max(_int(last.get("input_tokens")) - cached, 0),
@@ -286,6 +317,10 @@ def load_pi(home: Path) -> list[Usage]:
                         session=session,
                         project=project,
                         model=normalize_model(model),
+                        raw_model=model,
+                        access_provider=_source_label(msg.get("provider")),
+                        api=_source_label(msg.get("api")),
+                        response_model=msg.get("responseModel") if isinstance(msg.get("responseModel"), str) else "",
                         effort=effort,
                         at=at,
                         input=_int(usage.get("input")),
@@ -320,6 +355,8 @@ def load_opencode(home: Path) -> list[Usage]:
                 session=str(session),
                 project=_project(_dict(msg.get("path")).get("cwd")),
                 model=normalize_model(model),
+                raw_model=model,
+                access_provider=_source_label(msg.get("providerID")),
                 effort=_effort(msg.get("variant")),
                 at=at,
                 input=_int(tokens.get("input")),
@@ -380,6 +417,7 @@ def load_gemini(home: Path) -> list[Usage]:
                     session=session,
                     project=project,
                     model=normalize_model(model),
+                    raw_model=model,
                     effort=UNKNOWN,
                     at=at,
                     input=max(_int(tokens.get("input")) - cached, 0),
@@ -411,6 +449,7 @@ def load_copilot(home: Path) -> list[Usage]:
                 session=str(session),
                 project=_project(cwd),
                 model=normalize_model(model),
+                raw_model=model,
                 effort=_effort(effort),
                 at=at,
                 input=max(_int(inp) - _int(read) - _int(write), 0),
@@ -528,15 +567,22 @@ def build_report(
         if (start and local < start) or usage.tokens == 0:
             continue
         cost, basis = cost_of(usage, index)
+        route, route_basis = backend_route(usage)
         key = (
             local.strftime("%Y-%m-%dT%H"),
             usage.harness,
-            provider_of(usage.model),
+            model_vendor_of(usage.model),
             usage.model,
             usage.effort,
             usage.project,
             usage.session,
             basis,
+            usage.access_provider,
+            route,
+            route_basis,
+            usage.raw_model,
+            usage.response_model,
+            usage.api,
         )
         acc = rows.setdefault(key, [0, 0, 0, 0, 0, 0.0])
         for i, value in enumerate((1, usage.input, usage.output, usage.cache_read, usage.cache_write, cost)):

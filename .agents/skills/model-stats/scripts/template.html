@@ -112,18 +112,22 @@
 
     <h2>Mix</h2>
     <section class="grid">
-      <div class="card"><h3>Providers</h3><p>Which model makers get your usage.</p><div class="chart"><canvas id="c-provider"></canvas></div></div>
+      <div class="card"><h3>Model vendors</h3><p>Model makers inferred from names, not your access service.</p><div class="chart"><canvas id="c-provider"></canvas></div></div>
+      <div class="card"><h3>Access providers</h3><p>Recorded client provider IDs. Unknown means not recorded; IDs are not billing or host identities.</p><div class="chart"><canvas id="c-access-provider"></canvas></div></div>
+      <div class="card"><h3>Backend routes</h3><p>Recognized adapter names or prefix heuristics, not verified serving hosts. Unknown is retained.</p><div class="chart"><canvas id="c-backend"></canvas></div></div>
       <div class="card"><h3>Models</h3><p>Top models, with the long tail folded into Other.</p><div class="chart"><canvas id="c-model"></canvas></div></div>
       <div class="card"><h3>Effort</h3><p>Thinking / reasoning level chosen per request.</p><div class="chart"><canvas id="c-effort"></canvas></div></div>
       <div class="card"><h3>Harnesses</h3><p>Which CLI the usage came through.</p><div class="chart"><canvas id="c-harness"></canvas></div></div>
       <div class="card wide"><h3>Models by effort</h3><p>How each model's usage splits across effort levels.</p><div class="chart tall"><canvas id="c-model-effort"></canvas></div></div>
-      <div class="card wide"><h3>Harnesses by provider</h3><p>Which models you reach for in each CLI.</p><div class="chart"><canvas id="c-harness-provider"></canvas></div></div>
+      <div class="card wide"><h3>Model vendors by harness</h3><p>Which model makers appear in each CLI.</p><div class="chart"><canvas id="c-harness-provider"></canvas></div></div>
+      <div class="card wide"><h3>Access providers by harness</h3><p>Recorded access services per CLI, with missing metadata kept as Unknown.</p><div class="chart"><canvas id="c-harness-access"></canvas></div></div>
+      <div class="card wide"><h3>Model vendors by backend route</h3><p>Route hints and model makers describe the same usage; do not add the charts together.</p><div class="chart"><canvas id="c-backend-vendor"></canvas></div></div>
     </section>
 
     <h2>Over time</h2>
     <section class="grid">
       <div class="card wide"><h3>Cost per month</h3><p>Costs within the selected period, grouped by calendar month. Partial months are not projected to a full month; months with no spend show zero. Always shows USD, even in Tokens mode.</p><div class="chart"><canvas id="c-monthly-cost"></canvas></div></div>
-      <div class="card wide"><h3 id="timeline-title">Daily usage by provider</h3><p>Stacked by model provider.</p><div class="chart"><canvas id="c-timeline"></canvas></div></div>
+      <div class="card wide"><h3 id="timeline-title">Daily usage by model vendor</h3><p>Stacked by model maker, not access service.</p><div class="chart"><canvas id="c-timeline"></canvas></div></div>
       <div class="card"><h3>Running total</h3><p>Cumulative across the period.</p><div class="chart"><canvas id="c-cumulative"></canvas></div></div>
       <div class="card"><h3>Weekdays</h3><p>Total by day of the week.</p><div class="chart"><canvas id="c-weekday"></canvas></div></div>
       <div class="card wide" id="calendar-card"><h3>Calendar</h3><p>Each square is one day’s total: dollars in Cost mode, tokens in Tokens mode. Columns are weeks; rows are weekdays. Hover for the date and exact total.</p><p>Grey means zero. Purple → blue → teal → yellow means more, relative to each chart’s highest value.</p><div class="heat" id="calendar"></div><div class="legend-scale" id="calendar-scale"></div></div>
@@ -141,6 +145,7 @@
     <section class="grid">
       <div class="card wide"><h3>Top projects</h3><p>By working directory name.</p><div class="chart tall"><canvas id="c-project"></canvas></div></div>
       <div class="card wide"><h3>Top sessions</h3><p>The ten biggest sessions in the period.</p><div class="table-wrap"><table class="data" id="sessions"></table></div></div>
+      <div class="card wide"><h3>Routes and raw IDs</h3><p>Adapter means a recognized Pi provider ID; selector-heuristic means a generic model prefix. Neither proves hosting. API protocol is separate from provider and billing party. Raw IDs may include private deployment/account identifiers.</p><div class="table-wrap"><table class="data" id="routes"></table></div></div>
       <div class="card wide"><h3>All models</h3><p>Every model in the period, as a table.</p><div class="table-wrap"><table class="data" id="models"></table></div></div>
     </section>
   </div>
@@ -152,7 +157,9 @@ const REPORT = /*__REPORT__*/null;
 
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const SERIES = () => ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'].map(css);
-const PROVIDER_SLOT = { Anthropic: 0, OpenAI: 2, Google: 1, Moonshot: 6, Alibaba: 3 };
+const VENDOR_SLOT = { Anthropic: 0, OpenAI: 2, Google: 1, Moonshot: 6, Alibaba: 3 };
+const BACKEND_SLOT = { Bedrock: 4, 'Vertex AI': 1, Gemini: 2 };
+const displayLabel = key => key === 'unknown' ? 'Unknown' : key;
 const HARNESS_SLOT = { 'Claude Code': 0, pi: 1, OpenCode: 2, 'Gemini CLI': 3, 'Copilot CLI': 6, Codex: 4 };
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown'];
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -165,6 +172,7 @@ const tokensOf = r => r.input + r.output + r.cacheRead + r.cacheWrite;
 let metric = 'cost';
 const valueOf = r => metric === 'cost' ? r.cost : tokensOf(r);
 const fmt = v => metric === 'cost' ? usd(v) : compact(v);
+const valueOfRoute = r => metric === 'cost' ? r.cost : r.tokens;
 const axisFmt = v => metric === 'cost' ? `$${compact(v)}` : compact(v);
 
 const rows = REPORT.rows.map(r => Object.fromEntries(REPORT.columns.map((c, i) => [c, r[i]])));
@@ -185,12 +193,15 @@ const sortedDesc = map => [...map.entries()].sort((a, b) => b[1] - a[1]);
 // Colours follow the entity, fixed once from combined cost+token rank so toggling never repaints.
 const modelRank = sortedDesc(sumBy(rows, r => r.model, r => r.cost * 1e6 + tokensOf(r))).map(([m]) => m);
 const topModels = modelRank.slice(0, TOP_MODELS);
+const accessRank = sortedDesc(sumBy(rows, r => r.accessProvider, r => r.cost * 1e6 + tokensOf(r))).map(([p]) => p);
 const modelKey = m => topModels.includes(m) ? m : 'Other';
 const colorFor = (kind, key) => {
   const s = SERIES();
   if (key === 'Other' || key === 'unknown') return css('--other');
   if (kind === 'model') return s[topModels.indexOf(key)] ?? css('--other');
-  if (kind === 'provider') return s[PROVIDER_SLOT[key]] ?? css('--other');
+  if (kind === 'vendor') return s[VENDOR_SLOT[key]] ?? css('--other');
+  if (kind === 'access') return s[accessRank.indexOf(key) % s.length] ?? css('--other');
+  if (kind === 'backend') return s[BACKEND_SLOT[key]] ?? css('--other');
   if (kind === 'harness') return s[HARNESS_SLOT[key]] ?? css('--other');
   if (kind === 'effort') {
     const slot = EFFORT_ORDER.indexOf(key);
@@ -236,7 +247,7 @@ function doughnut(id, kind, keyFn) {
   chart(id, {
     type: 'doughnut',
     data: {
-      labels: entries.map(([k]) => k),
+      labels: entries.map(([k]) => displayLabel(k)),
       datasets: [{
         data: entries.map(([, v]) => v),
         backgroundColor: entries.map(([k]) => colorFor(kind, k)),
@@ -263,7 +274,7 @@ function stackedBar(id, { categories, catKey, series, seriesKey, kind, horizonta
   const datasets = series.map(s => {
     const byCat = sumBy(rows.filter(r => seriesKey(r) === s), catKey);
     let data = categories.map(c => byCat.get(c) || 0);
-    return { label: s, data, backgroundColor: colorFor(kind, s), borderColor: css('--card-bg'), borderWidth: 1, borderRadius: 4, borderSkipped: false };
+    return { label: displayLabel(s), data, backgroundColor: colorFor(kind, s), borderColor: css('--card-bg'), borderWidth: 1, borderRadius: 4, borderSkipped: false };
   });
   if (percent) {
     const totals = categories.map((_, i) => datasets.reduce((a, d) => a + d.data[i], 0) || 1);
@@ -273,7 +284,7 @@ function stackedBar(id, { categories, catKey, series, seriesKey, kind, horizonta
   const valueAxis = { stacked: true, max: percent ? 100 : undefined, ticks: { callback: v => percent ? `${v}%` : axisFmt(v) } };
   chart(id, {
     type: 'bar',
-    data: { labels: categories, datasets: datasets.filter(d => d.data.some(v => v > 0)) },
+    data: { labels: categories.map(displayLabel), datasets: datasets.filter(d => d.data.some(v => v > 0)) },
     fmt: percent ? v => `${v.toFixed(1)}%` : undefined,
     options: {
       indexAxis: horizontal ? 'y' : 'x',
@@ -424,7 +435,9 @@ function render() {
   });
   kpis();
   basisNote();
-  doughnut('c-provider', 'provider', r => r.provider);
+  doughnut('c-provider', 'vendor', r => r.modelVendor);
+  doughnut('c-access-provider', 'access', r => r.accessProvider);
+  doughnut('c-backend', 'backend', r => r.backendRoute);
   doughnut('c-model', 'model', r => modelKey(r.model));
   doughnut('c-effort', 'effort', r => r.effort);
   doughnut('c-harness', 'harness', r => r.harness);
@@ -433,8 +446,12 @@ function render() {
   const efforts = EFFORT_ORDER.filter(e => rows.some(r => r.effort === e));
   stackedBar('c-model-effort', { categories: models, catKey: r => modelKey(r.model), series: efforts, seriesKey: r => r.effort, kind: 'effort', horizontal: true });
   const harnesses = sortedDesc(sumBy(rows, r => r.harness)).map(([h]) => h);
-  const providers = sortedDesc(sumBy(rows, r => r.provider)).map(([p]) => p);
-  stackedBar('c-harness-provider', { categories: harnesses, catKey: r => r.harness, series: providers, seriesKey: r => r.provider, kind: 'provider', horizontal: true });
+  const vendors = sortedDesc(sumBy(rows, r => r.modelVendor)).map(([v]) => v);
+  const accessProviders = sortedDesc(sumBy(rows, r => r.accessProvider)).map(([p]) => p);
+  const backendRoutes = sortedDesc(sumBy(rows, r => r.backendRoute)).map(([b]) => b);
+  stackedBar('c-harness-provider', { categories: harnesses, catKey: r => r.harness, series: vendors, seriesKey: r => r.modelVendor, kind: 'vendor', horizontal: true });
+  stackedBar('c-harness-access', { categories: harnesses, catKey: r => r.harness, series: accessProviders, seriesKey: r => r.accessProvider, kind: 'access', horizontal: true });
+  stackedBar('c-backend-vendor', { categories: backendRoutes, catKey: r => r.backendRoute, series: vendors, seriesKey: r => r.modelVendor, kind: 'vendor', horizontal: true });
 
   const monthlyCosts = REPORT.monthly.map(({ month, cost }) => [
     new Date(`${month}-01T12:00:00`).toLocaleDateString('en', { month: 'short', year: 'numeric' }), cost,
@@ -444,10 +461,10 @@ function render() {
   const hourly = REPORT.period === 'day';
   const days = dateRange();
   const weekly = !hourly && days.length > 90;
-  document.getElementById('timeline-title').textContent = `${hourly ? 'Hourly' : weekly ? 'Weekly' : 'Daily'} usage by provider`;
+  document.getElementById('timeline-title').textContent = `${hourly ? 'Hourly' : weekly ? 'Weekly' : 'Daily'} usage by model vendor`;
   const bucket = r => hourly ? `${String(r.hourOfDay).padStart(2, '0')}:00` : weekly ? weekOf(r.date) : r.date;
   const buckets = hourly ? Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, '0')}:00`) : weekly ? [...new Set(days.map(weekOf))] : days;
-  stackedBar('c-timeline', { categories: buckets, catKey: bucket, series: providers, seriesKey: r => r.provider, kind: 'provider' });
+  stackedBar('c-timeline', { categories: buckets, catKey: bucket, series: vendors, seriesKey: r => r.modelVendor, kind: 'vendor' });
 
   const perBucket = sumBy(rows, bucket);
   let running = 0;
@@ -505,15 +522,26 @@ function render() {
   table('sessions', [['Last active'], ['Harness'], ['Project'], ['Models'], ['Requests', true], ['Tokens', true], ['Cost', true]],
     topSessions.map(s => [s.last.replace('T', ' ') + ':00', s.harness, s.project, [...s.models].join(', '), s.requests.toLocaleString('en'), compact(s.tokens), usd(s.cost)]));
 
+  const routes = new Map();
+  rows.forEach(r => {
+    const key = JSON.stringify([r.harness, r.accessProvider, r.backendRoute, r.backendBasis, r.model, r.rawModel, r.responseModel, r.api]);
+    const route = routes.get(key) || { ...r, requests: 0, tokens: 0, cost: 0 };
+    route.requests += r.requests; route.tokens += tokensOf(r); route.cost += r.cost;
+    routes.set(key, route);
+  });
+  table('routes', [['Harness'], ['Access provider'], ['Backend route'], ['Evidence'], ['Model'], ['Requested model ID'], ['Response model'], ['API protocol'], ['Requests', true], ['Tokens', true], ['Cost', true]],
+    [...routes.values()].sort((a, b) => valueOfRoute(b) - valueOfRoute(a))
+      .map(r => [r.harness, displayLabel(r.accessProvider), displayLabel(r.backendRoute), r.backendBasis, r.model, r.rawModel || 'Not recorded', r.responseModel || 'Not recorded', displayLabel(r.api), r.requests.toLocaleString('en'), compact(r.tokens), usd(r.cost)]));
+
   const perModel = new Map();
   rows.forEach(r => {
-    const m = perModel.get(r.model) || { provider: r.provider, requests: 0, tokens: 0, cost: 0 };
+    const m = perModel.get(r.model) || { vendor: r.modelVendor, requests: 0, tokens: 0, cost: 0 };
     m.requests += r.requests; m.tokens += tokensOf(r); m.cost += r.cost;
     perModel.set(r.model, m);
   });
-  table('models', [['Model'], ['Provider'], ['Requests', true], ['Tokens', true], ['Cost', true]],
+  table('models', [['Model'], ['Model vendor'], ['Requests', true], ['Tokens', true], ['Cost', true]],
     [...perModel.entries()].sort((a, b) => (metric === 'cost' ? b[1].cost - a[1].cost : b[1].tokens - a[1].tokens))
-      .map(([m, s]) => [m, s.provider, s.requests.toLocaleString('en'), compact(s.tokens), usd(s.cost)]));
+      .map(([m, s]) => [m, s.vendor, s.requests.toLocaleString('en'), compact(s.tokens), usd(s.cost)]));
 }
 
 // Monday of the week containing an ISO date, as an ISO date.

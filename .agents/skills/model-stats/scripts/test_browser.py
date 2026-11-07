@@ -7,11 +7,13 @@ from colorsys import rgb_to_hsv
 from datetime import UTC, datetime, timezone
 from itertools import combinations
 from pathlib import Path
+import os
 
 import pytest
 import report
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 from report import Usage
+from test_report import metadata_report
 
 # Capture chart options offline without depending on the Chart.js CDN.
 CHART_CAPTURE = """
@@ -46,8 +48,11 @@ window.Chart = class {
 
 @pytest.fixture(scope="module")
 def browser() -> Iterator[Browser]:
+    channel = os.environ.get("MODEL_STATS_BROWSER_CHANNEL", "chrome")
+    if channel not in ("chrome", "chromium"):
+        pytest.fail("MODEL_STATS_BROWSER_CHANNEL must be chrome or chromium")
     with sync_playwright() as playwright:
-        instance = playwright.chromium.launch(channel="chrome")
+        instance = playwright.chromium.launch(channel=channel)
         yield instance
         instance.close()
 
@@ -297,6 +302,51 @@ def test_month_period_displays_month_to_date_title(page: Page, tmp_path: Path) -
     expect(
         page.get_by_role("heading", name="AI model usage · Month to date", exact=True)
     ).to_be_visible()
+
+
+@pytest.mark.parametrize("theme", ["anthropic", "fastly"])
+def test_provider_and_backend_charts_are_distinct(
+    page: Page, tmp_path: Path, theme: str
+) -> None:
+    data = metadata_report(tmp_path, [
+        {"provider": "gateway", "model": "bedrock/global.openai.gpt-6-luna", "api": "openai-responses"},
+        {"provider": "amazon-bedrock", "model": "global.openai.gpt-6-luna", "api": "bedrock-converse-stream"},
+        {"model": "gpt-6-luna"},
+    ])
+    path = tmp_path / "routes.html"
+    path.write_text(report.render_html(data, report.TEMPLATE.read_text(encoding="utf-8"), theme=theme), encoding="utf-8")
+    page.goto(path.as_uri())
+    expect(page.get_by_role("heading", name="Model vendors", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Access providers", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Backend routes", exact=True)).to_be_visible()
+    page.wait_for_function("window.chartConfigs['c-access-provider'] && window.chartConfigs['c-backend']")
+    assert set(page.evaluate("window.chartConfigs['c-access-provider'].data.labels")) == {
+        "gateway", "amazon-bedrock", "Unknown",
+    }
+    assert set(page.evaluate("window.chartConfigs['c-backend'].data.labels")) == {"Bedrock", "Unknown"}
+    assert page.evaluate("window.chartConfigs['c-provider'].data.labels") == ["OpenAI"]
+    for metric in ("Tokens", "Cost"):
+        page.get_by_role("button", name=metric, exact=True).click()
+        page.get_by_label("Appearance").select_option("dark")
+        page.get_by_label("Appearance").select_option("light")
+        sums = page.evaluate("""() => ['c-provider', 'c-access-provider', 'c-backend'].map(id =>
+          window.chartConfigs[id].data.datasets[0].data.reduce((a, b) => a + b, 0))""")
+        assert sums == ([60, 60, 60] if metric == "Tokens" else [0.75, 0.75, 0.75])
+        assert set(page.evaluate("window.chartConfigs['c-backend'].data.labels")) == {"Bedrock", "Unknown"}
+    expect(page.locator("#routes")).to_contain_text("bedrock/global.openai.gpt-6-luna")
+    expect(page.locator("#routes")).to_contain_text("openai-responses")
+    expect(page.locator("#routes")).to_contain_text("selector-heuristic")
+
+
+def test_route_metadata_is_rendered_as_text(page: Page, tmp_path: Path) -> None:
+    provider = '</script><img src=x onerror="window.metadataInjected=true">'
+    data = metadata_report(tmp_path, [{"provider": provider, "model": "gpt-6-luna"}])
+    path = tmp_path / "untrusted-metadata.html"
+    path.write_text(report.render_html(data, report.TEMPLATE.read_text(encoding="utf-8")), encoding="utf-8")
+    page.goto(path.as_uri())
+    expect(page.locator("#routes")).to_contain_text(provider)
+    assert page.locator("#routes img").count() == 0
+    assert page.evaluate("window.metadataInjected === undefined")
 
 
 @pytest.mark.parametrize("period", ["month", "year"])
