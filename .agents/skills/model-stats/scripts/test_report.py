@@ -76,8 +76,8 @@ def test_normalize_model(raw: str, expected: str) -> None:
         ("mystery-1", "Other"),
     ],
 )
-def test_provider_of(model: str, provider: str) -> None:
-    assert report.provider_of(model) == provider
+def test_model_vendor_of(model: str, provider: str) -> None:
+    assert report.model_vendor_of(model) == provider
 
 
 def test_load_claude_dedupes_streamed_replies_and_keeps_1h_cache(tmp_path: Path) -> None:
@@ -108,6 +108,9 @@ def test_load_claude_dedupes_streamed_replies_and_keeps_1h_cache(tmp_path: Path)
     assert (got.harness, got.session, got.project, got.effort) == ("Claude Code", "sess", "alpha", "xhigh")
     assert (got.input, got.output, got.cache_read, got.cache_write, got.cache_write_1h) == (2, 40, 500, 80, 60)
     assert got.cost is None
+    assert got.access_provider == report.UNKNOWN
+    assert got.api == report.UNKNOWN
+    assert got.raw_model == "claude-opus-5-5"
 
 
 def test_load_codex_uses_turn_deltas_and_skips_repeated_totals(tmp_path: Path) -> None:
@@ -141,6 +144,8 @@ def test_load_codex_uses_turn_deltas_and_skips_repeated_totals(tmp_path: Path) -
     assert (first.session, first.project, first.effort) == ("cx", "beta", "medium")
     assert (first.input, first.cache_read, first.output) == (30, 60, 7)
     assert (second.effort, second.input) == ("high", 5)
+    assert first.access_provider == second.access_provider == report.UNKNOWN
+    assert first.raw_model == second.raw_model == "gpt-5.5"
 
 
 def test_load_pi_carries_thinking_level_forward_and_keeps_logged_cost(tmp_path: Path) -> None:
@@ -231,6 +236,7 @@ def test_load_gemini_reads_both_formats_and_dedupes_by_id(tmp_path: Path) -> Non
 
     assert [(u.session, u.project) for u in got] == [("gs1", "epsilon"), ("gs2", "unknown")]
     assert (got[0].input, got[0].output, got[0].cache_read, got[0].effort) == (10000, 100, 2000, "unknown")
+    assert all(u.access_provider == report.UNKNOWN and u.raw_model == "gemini-3.8-flash" for u in got)
 
 
 def test_load_copilot_strips_cache_from_input(tmp_path: Path) -> None:
@@ -249,6 +255,8 @@ def test_load_copilot_strips_cache_from_input(tmp_path: Path) -> None:
 
     assert (got.model, got.project, got.effort) == ("claude-opus-4-6", "zeta", "high")
     assert (got.input, got.cache_read, got.cache_write, got.output) == (3, 30461, 286, 171)
+    assert got.access_provider == report.UNKNOWN
+    assert got.raw_model == "claude-opus-4.6"
 
 
 def test_load_all_is_empty_without_logs(tmp_path: Path) -> None:
@@ -464,7 +472,7 @@ def test_build_report_filters_period_and_aggregates_per_hour() -> None:
     record = dict(zip(got["columns"], row, strict=True))
     assert record["hour"] == "2026-09-24T15"
     assert (
-        record["provider"],
+        record["modelVendor"],
         record["basis"],
         record["requests"],
         record["cost"],
@@ -587,6 +595,128 @@ def test_main_writes_page_to_tmp_and_prints_path(period: str, tmp_path: Path, ca
         assert '"monthly":[' in html
     finally:
         page.unlink()
+
+
+def metadata_report(tmp_path: Path, messages: list[dict[str, object]]) -> dict[str, object]:
+    """Use synthetic source logs, never live sessions or current configuration."""
+    write_jsonl(
+        tmp_path / ".pi/agent/sessions/project/session.jsonl",
+        [{"type": "session", "id": "synthetic", "cwd": "/fixture/project"}]
+        + [{"type": "message", "timestamp": NOW.isoformat(), "message": {
+            "role": "assistant", "usage": {
+                "input": 10, "output": 5, "cacheRead": 2, "cacheWrite": 3,
+                "cost": {"total": 0.25},
+            }, **message,
+        }} for message in messages],
+    )
+    return report.build_report(report.load_pi(tmp_path), {}, "month", NOW)
+
+
+def report_records(data: dict[str, object]) -> list[dict[str, object]]:
+    return [dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
+
+
+def test_pi_keeps_per_response_access_provider_and_protocol(tmp_path: Path) -> None:
+    data = metadata_report(tmp_path, [
+        {"provider": "gateway", "model": "bedrock/global.openai.gpt-6-luna", "api": "openai-responses"},
+        {"provider": "amazon-bedrock", "model": "global.openai.gpt-6-luna", "api": "bedrock-converse-stream"},
+    ])
+    records = report_records(data)
+    assert {row.get("accessProvider") for row in records} == {"gateway", "amazon-bedrock"}
+    assert {row.get("api") for row in records} == {"openai-responses", "bedrock-converse-stream"}
+    assert {row.get("modelVendor") for row in records} == {"OpenAI"}
+    assert {row["model"] for row in records} == {"gpt-6-luna"}
+    assert sum(row["requests"] for row in records) == 2
+    assert sum(row["cost"] for row in records) == pytest.approx(0.5)
+    assert sum(row["input"] + row["output"] + row["cacheRead"] + row["cacheWrite"] for row in records) == 40
+    assert data["monthly"] == [{"month": "2026-09", "cost": 0.5}]
+
+
+@pytest.mark.parametrize(("provider", "model", "route", "basis"), [
+    ("amazon-bedrock", "global.openai.gpt-6-luna", "Bedrock", "adapter"),
+    ("google-vertex", "gemini-4-argon", "Vertex AI", "adapter"),
+    ("google-vertex", "bedrock/global.openai.gpt-6-luna", "Vertex AI", "adapter"),
+    ("gateway", "bedrock/global.openai.gpt-6-luna", "Bedrock", "selector-heuristic"),
+    ("proxy", "amazon-bedrock/global.anthropic.claude-opus-5-5", "Bedrock", "selector-heuristic"),
+    ("gateway", "gemini/gemini-4-argon", "Gemini", "selector-heuristic"),
+    ("custom", "gpt-6-luna", report.UNKNOWN, "unknown"),
+    ("custom", "global.anthropic.claude-opus-5-5", report.UNKNOWN, "unknown"),
+    ("custom", "us.openai.gpt-6-luna", report.UNKNOWN, "unknown"),
+    ("custom", "arn:aws:bedrock:region:account:inference-profile/model", report.UNKNOWN, "unknown"),
+    ("openrouter", "openai/gpt-6-luna", report.UNKNOWN, "unknown"),
+])
+def test_backend_routes_have_explicit_evidence_and_unknown_fallback(
+    tmp_path: Path, provider: str, model: str, route: str, basis: str
+) -> None:
+    [record] = report_records(metadata_report(tmp_path, [{
+        "provider": provider, "model": model, "api": "openai-responses",
+    }]))
+    assert record.get("backendRoute") == route
+    assert record.get("backendBasis") == basis
+    assert record.get("accessProvider") == provider
+    assert record.get("rawModel") == model
+
+
+def test_missing_provider_does_not_invent_direct_vendor_access(tmp_path: Path) -> None:
+    [record] = report_records(metadata_report(tmp_path, [{"model": "gpt-6-luna"}]))
+    assert record.get("modelVendor") == "OpenAI"
+    assert record.get("accessProvider") == report.UNKNOWN
+    assert record.get("backendRoute") == report.UNKNOWN
+    assert record.get("api") == report.UNKNOWN
+
+
+def test_response_model_is_detail_not_backend_evidence(tmp_path: Path) -> None:
+    [record] = report_records(metadata_report(tmp_path, [{
+        "provider": "custom", "model": "gpt-6-luna",
+        "responseModel": "global.openai.gpt-6-luna", "api": "openai-responses",
+    }]))
+    assert record.get("responseModel") == "global.openai.gpt-6-luna"
+    assert record.get("rawModel") == "gpt-6-luna"
+    assert record.get("backendRoute") == report.UNKNOWN
+
+
+def test_same_display_model_keeps_different_raw_selectors_separate(tmp_path: Path) -> None:
+    data = metadata_report(tmp_path, [
+        {"provider": "gateway", "model": "bedrock/global.openai.gpt-6-luna"},
+        {"provider": "gateway", "model": "gpt-6-luna"},
+    ])
+    records = report_records(data)
+    assert len(records) == 2
+    assert {row["model"] for row in records} == {"gpt-6-luna"}
+    assert {row.get("backendRoute") for row in records} == {"Bedrock", report.UNKNOWN}
+    assert sum(row["cost"] for row in records) == pytest.approx(0.5)
+
+
+def test_other_harness_metadata_defaults_do_not_guess_provider_from_family() -> None:
+    for harness in ("Claude Code", "Codex", "Gemini CLI", "Copilot CLI"):
+        [record] = report_records(report.build_report([usage(harness=harness, model="gpt-6-luna")], {}, "month", NOW))
+        assert record.get("accessProvider") == report.UNKNOWN
+        assert record.get("backendRoute") == report.UNKNOWN
+        assert record.get("api") == report.UNKNOWN
+
+
+def test_opencode_provider_id_is_passthrough_not_native_pi_route(tmp_path: Path) -> None:
+    msg = {
+        "role": "assistant", "modelID": "global.openai.gpt-6-luna", "providerID": "amazon-bedrock",
+        "time": {"created": int(NOW.timestamp() * 1000)}, "tokens": {"input": 10, "output": 5},
+    }
+    make_db(tmp_path / ".local/share/opencode/opencode.db", "CREATE TABLE message (session_id TEXT, data TEXT)",
+            [("synthetic", json.dumps(msg))], "INSERT INTO message VALUES (?, ?)")
+    [record] = report_records(report.build_report(report.load_opencode(tmp_path), {}, "month", NOW))
+    assert record.get("accessProvider") == "amazon-bedrock"
+    assert record.get("backendRoute") == report.UNKNOWN
+    assert record.get("rawModel") == "global.openai.gpt-6-luna"
+
+
+def test_route_metadata_escapes_html_and_preserves_asset_markers(tmp_path: Path) -> None:
+    provider = '</script><img src=x onerror="alert(1)"> /*__DESIGN__*/'
+    data = metadata_report(tmp_path, [{"provider": provider, "model": "gpt-6-luna"}])
+    [record] = report_records(data)
+    assert record.get("accessProvider") == provider
+    html = report.render_html(data, report.TEMPLATE.read_text(encoding="utf-8"))
+    assert r"<\/script><img" in html
+    assert "</script><img" not in html
+    assert "/*__DESIGN__*/" in html
 
 
 def test_main_opens_the_page(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
